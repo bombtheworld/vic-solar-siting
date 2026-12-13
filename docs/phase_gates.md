@@ -49,8 +49,8 @@ Every phase must preserve these non-negotiable engineering standards:
 | `P1-HYGIENE` | Incremental commits & repo privacy | `git log --all --full-history --name-status`, `git status` | Focused milestone commits; zero exposure of `PROJECT_NOTES.md`, `data/`, or `.env` |
 
 ### Environment Verification Distinction (Offline vs. Live PostGIS)
-- **Offline / Local GDAL/OGR Verification**: Executed inside the build environment using `tests/test_*.py`, `src/suitability.py --mode local`, and `src/run_dq.py --mode local --strict` against `data/raw/*.gpkg`.
-- **Host Live PostGIS & Remote Push Gate**: Running `docker compose up -d`, `src/load_postgis.py`, `src/suitability.py --mode postgis`, `src/run_dq.py --mode postgis --strict` against `vicgis`, and `git push origin main` requires host Docker/TCP/network access. Any criterion requiring live PostGIS execution remains explicitly tracked as **pending host verification** until executed on the host database (never assumed or simulated).
+- **Offline / Local GDAL/OGR Verification**: Executed using `tests/test_*.py` (33/33 passing), `src/suitability.py --mode local`, and `src/run_dq.py --mode local --strict` against `data/raw/*.gpkg`.
+- **Host Live PostGIS Verification**: Executed end-to-end against PostgreSQL 16 + PostGIS 3.4 (`vicgis`) via `docker compose up -d`, `src/load_postgis.py`, `src/suitability.py --mode postgis`, and `src/run_dq.py --mode postgis --strict` (`overall_status = PASS`, `22` checks, `0` critical failures, `112` sites, `min_area = 50.0601 ha`, exact parity with offline GDAL/OGR outputs).
 
 ---
 

@@ -175,6 +175,6 @@ All unit and end-to-end acceptance tests (`tests/test_loader.py`, `tests/test_su
 
 Project execution is governed by explicit milestone gates documented in [`docs/phase_gates.md`](docs/phase_gates.md):
 
-- **Phase 1 (Implemented; Offline Verified)** — *Greater Bendigo Planning Suitability & Data Quality Foundation*: Reproducible ingestion, CRS-enforced PostGIS/GDAL suitability screening (`112` sites / `104,187.51 ha`), 22-check automated DQ governance, and offline test coverage (`docs/phase_gates.md` tracks host PostGIS run & Phase 2 entry gate).
+- **Phase 1 (Complete; Offline & Live PostGIS Verified)** — *Greater Bendigo Planning Suitability & Data Quality Foundation*: Reproducible ingestion, CRS-enforced PostGIS/GDAL suitability screening (`112` sites / `104,187.51 ha`), 22-check automated DQ governance (`0` critical failures), and full unit/acceptance test coverage (`docs/phase_gates.md` tracks Phase 2 entry gate).
 - **Phase 2 (Next)** — *Multi-Criteria Engineering, Terrain & Grid Integration*: DEM slope filtering (`<= 5%`), AEMO transmission/substation proximity in `EPSG:7855`, weighted multi-criteria suitability scoring, and ranked site maps.
 - **Phase 3 (Planned)** — *Cloud Infrastructure, Cloud-Native Exports & Orchestration*: Terraform-provisioned PostgreSQL/PostGIS, GeoParquet/DuckDB analytical exports, CI/CD checks, and scheduled VaaS refresh with DQ alerting.

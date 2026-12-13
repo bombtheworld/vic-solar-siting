@@ -426,6 +426,13 @@ class TestDqSql(unittest.TestCase):
         for fn in ("st_srid", "st_isvalid", "st_isempty", "st_transform", "st_intersects", "st_area"):
             self.assertIn(fn, self.norm_sql, f"Expected PostGIS check function {fn} in DQ SQL")
 
+    def test_no_postgres_reserved_overlaps_cte(self) -> None:
+        self.assertNotRegex(
+            self.stripped_sql,
+            r"(?:with|,)\s+overlaps\s+as\s*\(",
+            "PostgreSQL reserves OVERLAPS as a keyword; do not name a CTE `overlaps`.",
+        )
+
 
 class TestDqSyntheticFailureModes(unittest.TestCase):
     def _build_clean_baseline(

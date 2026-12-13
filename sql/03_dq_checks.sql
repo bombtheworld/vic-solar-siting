@@ -309,7 +309,7 @@ valid_7855 AS (
     WHERE geom_7855_raw IS NOT NULL
       AND NOT ST_IsEmpty(geom_7855_raw)
 ),
-overlaps AS (
+zone_overlaps AS (
     SELECT
         a.pfi AS pfi_a,
         b.pfi AS pfi_b,
@@ -325,14 +325,14 @@ stats AS (
     SELECT
         COUNT(*) AS overlap_pairs,
         COALESCE(SUM(overlap_m2), 0.0) AS total_overlap_m2
-    FROM overlaps
+    FROM zone_overlaps
 ),
 sample_pairs AS (
     SELECT STRING_AGG(pair_txt, ', ') AS sample_text
     FROM (
         SELECT pfi_a::TEXT || '<->' || pfi_b::TEXT || ' ('
                || ROUND(overlap_m2::NUMERIC, 2)::TEXT || ' m2)' AS pair_txt
-        FROM overlaps
+        FROM zone_overlaps
         ORDER BY overlap_m2 DESC
         LIMIT 10
     ) AS top_pairs
@@ -625,7 +625,7 @@ valid_7855 AS (
     WHERE geom_7855_raw IS NOT NULL
       AND NOT ST_IsEmpty(geom_7855_raw)
 ),
-overlaps AS (
+overlay_overlaps AS (
     SELECT
         ST_Area(ST_Intersection(a.geom_7855, b.geom_7855)) AS overlap_m2
     FROM valid_7855 AS a
@@ -639,7 +639,7 @@ stats AS (
     SELECT
         COUNT(*) AS overlap_pairs,
         COALESCE(SUM(overlap_m2), 0.0) AS total_overlap_m2
-    FROM overlaps
+    FROM overlay_overlaps
 )
 SELECT
     ctx.run_id,
@@ -827,7 +827,7 @@ WITH sites_7855 AS (
       AND NOT ST_IsEmpty(geom)
       AND ST_IsValid(geom)
 ),
-overlaps AS (
+candidate_overlaps AS (
     SELECT
         a.site_id AS site_a,
         b.site_id AS site_b,
@@ -843,14 +843,14 @@ stats AS (
     SELECT
         COUNT(*) AS overlap_pairs,
         COALESCE(SUM(overlap_m2), 0.0) AS total_overlap_m2
-    FROM overlaps
+    FROM candidate_overlaps
 ),
 sample_pairs AS (
     SELECT STRING_AGG(pair_txt, ', ') AS sample_text
     FROM (
         SELECT site_a::TEXT || '<->' || site_b::TEXT || ' ('
                || ROUND(overlap_m2::NUMERIC, 2)::TEXT || ' m2)' AS pair_txt
-        FROM overlaps
+        FROM candidate_overlaps
         ORDER BY overlap_m2 DESC
         LIMIT 10
     ) AS top_pairs

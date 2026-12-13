@@ -249,6 +249,7 @@ class TestLoadPostgisCli(unittest.TestCase):
             "FID=id",
             "GEOMETRY_NAME=geom",
             "LAUNDER=YES",
+            "OVERWRITE=YES",
             "PROMOTE_TO_MULTI",
             "EPSG:7844",
             "-overwrite",

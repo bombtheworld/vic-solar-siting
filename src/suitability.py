@@ -6,6 +6,7 @@ import argparse
 import importlib
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -742,6 +743,11 @@ def _resolve_pg_dsn(pg_dsn: str | None = None) -> str:
     return DEFAULT_PG_DSN
 
 
+def _mask_dsn(dsn: str) -> str:
+    """Redact passwords from PostgreSQL URI connection strings."""
+    return re.sub(r"(postgres(?:ql)?://[^:/@]+:)([^@]+)(@)", r"\1***\3", dsn)
+
+
 def _find_psql_executable() -> str | None:
     on_path = shutil.which("psql")
     if on_path:
@@ -769,10 +775,15 @@ def run_suitability_postgis(
         psycopg = None
 
     if psycopg is not None:
-        with psycopg.connect(resolved_dsn, autocommit=False) as conn:
-            conn.execute(sql_text)
-            conn.commit()
-        return "psycopg"
+        try:
+            with psycopg.connect(resolved_dsn, autocommit=False) as conn:
+                conn.execute(sql_text)
+                conn.commit()
+            return "psycopg"
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to execute {path} via psycopg ({_mask_dsn(resolved_dsn)}): {exc}"
+            ) from exc
 
     psql_bin = _find_psql_executable()
     if psql_bin is None:
@@ -781,12 +792,19 @@ def run_suitability_postgis(
             f"{path}."
         )
 
-    subprocess.run(
-        [psql_bin, resolved_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        subprocess.run(
+            [psql_bin, resolved_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        raise RuntimeError(
+            f"Failed to execute {path} via psql ({_mask_dsn(resolved_dsn)}): "
+            f"{stderr or f'exit code {exc.returncode}'}"
+        ) from exc
     return f"psql ({psql_bin})"
 
 

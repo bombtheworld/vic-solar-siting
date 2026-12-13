@@ -215,6 +215,8 @@ def build_ogr2ogr_command(
         "GEOMETRY_NAME=geom",
         "-lco",
         "LAUNDER=YES",
+        "-lco",
+        "OVERWRITE=YES",
         "-nlt",
         "PROMOTE_TO_MULTI",
         "-t_srs",

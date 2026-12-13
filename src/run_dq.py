@@ -1005,13 +1005,19 @@ def run_dq_postgis(
         psycopg = None
 
     raw_payload: str | None = None
+    masked_dsn = re.sub(r"(postgres(?:ql)?://[^:/@]+:)([^@]+)(@)", r"\1***\3", resolved_dsn)
     if psycopg is not None:
-        with psycopg.connect(resolved_dsn, autocommit=False) as conn:
-            conn.execute(sql_text)
-            conn.commit()
-            row = conn.execute(_FETCH_LATEST_RUN_SQL).fetchone()
-            if row is not None:
-                raw_payload = row[0]
+        try:
+            with psycopg.connect(resolved_dsn, autocommit=False) as conn:
+                conn.execute(sql_text)
+                conn.commit()
+                row = conn.execute(_FETCH_LATEST_RUN_SQL).fetchone()
+                if row is not None:
+                    raw_payload = row[0]
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to execute {path} via psycopg ({masked_dsn}): {exc}"
+            ) from exc
     else:
         psql_bin = _find_psql_executable()
         if psql_bin is None:
@@ -1019,18 +1025,25 @@ def run_dq_postgis(
                 "Neither Python package `psycopg` nor CLI `psql` is available to execute "
                 f"{path}."
             )
-        subprocess.run(
-            [psql_bin, resolved_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(path)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        fetch_res = subprocess.run(
-            [psql_bin, resolved_dsn, "-v", "ON_ERROR_STOP=1", "-At", "-c", _FETCH_LATEST_RUN_SQL],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            subprocess.run(
+                [psql_bin, resolved_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            fetch_res = subprocess.run(
+                [psql_bin, resolved_dsn, "-v", "ON_ERROR_STOP=1", "-At", "-c", _FETCH_LATEST_RUN_SQL],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            raise RuntimeError(
+                f"Failed to execute {path} via psql ({masked_dsn}): "
+                f"{stderr or f'exit code {exc.returncode}'}"
+            ) from exc
         raw_payload = fetch_res.stdout.strip()
 
     if not raw_payload:
