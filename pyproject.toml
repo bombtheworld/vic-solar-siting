@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vic-solar-siting"
+version = "0.1.0"
+description = "Greater Bendigo utility-scale solar/BESS siting suitability and geospatial data quality pipeline (PostGIS + GDAL/OGR)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg[binary]>=3.2",
+]
+
+# Note on GDAL/OGR & SpatiaLite system dependencies:
+# This project uses system/Homebrew GDAL (`ogr2ogr`, `ogrinfo`, `osgeo.ogr`, `osgeo.osr`)
+# and SpatiaLite (`mod_spatialite`) rather than compiling GDAL wheels inside the venv.
+# On macOS (Homebrew): `brew install gdal libpq spatialite-tools`
+# Core offline unit tests run with Python stdlib `unittest` + system `osgeo`.
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+vic-load-postgis = "src.load_postgis:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
