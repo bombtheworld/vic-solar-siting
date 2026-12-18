@@ -868,6 +868,10 @@ class TestDqSyntheticFailureModes(unittest.TestCase):
             self.assertEqual(self_ov_check["status"], "FAIL")
 
 
+@unittest.skipUnless(
+    ZONES_GPKG.is_file() and OVERLAYS_GPKG.is_file(),
+    "Real Bendigo GeoPackages not present",
+)
 class TestDqRealBendigo(unittest.TestCase):
     def test_real_bendigo_suitability_and_dq_strict_pass(self) -> None:
         self.assertTrue(SUITABILITY_SCRIPT.is_file(), f"Missing {SUITABILITY_SCRIPT}")

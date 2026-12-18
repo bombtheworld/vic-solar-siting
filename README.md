@@ -1,5 +1,7 @@
 # `vic-solar-siting` — Greater Bendigo Utility-Scale Solar Siting & Geospatial Data Quality Pipeline
 
+[![CI](https://github.com/bombtheworld/vic-solar-siting/actions/workflows/ci.yml/badge.svg)](https://github.com/bombtheworld/vic-solar-siting/actions/workflows/ci.yml)
+
 A reproducible **PostGIS + Python (GDAL/OGR)** spatial engineering pipeline that evaluates Greater Bendigo's statutory planning controls (`Vicmap Planning`) to identify contiguous utility-scale solar candidate sites (`>= 50 ha`) under strict Coordinate Reference System (CRS) and automated Data Quality (DQ) governance.
 
 ---
@@ -168,6 +170,16 @@ python3 -m unittest discover -s tests -v
 ```
 
 All unit and end-to-end acceptance tests (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`) run cleanly offline against synthetic edge cases and the Greater Bendigo GeoPackages.
+
+### 4. Read-Only FastAPI Service & CI Quality Gate
+
+```bash
+# Serve Phase 1 candidate sites and latest DQ report (read-only)
+uvicorn src.api:app --reload
+```
+
+- **Endpoints**: `GET /health` (CRS & artifact readiness), `GET /sites` (area, compactness, and soft-overlay filtering with pagination), `GET /sites/{site_id}`, and `GET /dq/latest` (filterable by `status` and `severity`), with interactive OpenAPI docs at `/docs`.
+- **CI Quality Gate (`.github/workflows/ci.yml`)**: Runs Ruff baseline checks, full synthetic and API `pytest` suites (`tests/`), and an isolated PostgreSQL 16 + PostGIS 3.4 (`vicgis_test`) integration test (`tests/test_postgis_integration.py`) verifying `load_postgis.py` → `suitability.py --mode postgis` → `run_dq.py --mode postgis --strict`.
 
 ---
 

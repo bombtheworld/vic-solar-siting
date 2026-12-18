@@ -1,0 +1,88 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  lint-and-unit:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system GDAL and Python venv
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal python3-venv
+
+      - name: Create virtual environment inheriting system GDAL
+        run: /usr/bin/python3 -m venv --system-site-packages .venv
+
+      - name: Install project and dev dependencies
+        run: |
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e '.[dev]'
+
+      - name: Verify GDAL and FastAPI imports
+        run: |
+          .venv/bin/python -c "from osgeo import gdal, ogr, osr; print('GDAL:', gdal.VersionInfo())"
+          .venv/bin/python -c "import src.api; from fastapi.testclient import TestClient; print('FastAPI app:', src.api.app.title)"
+
+      - name: Run Ruff baseline lint check
+        run: .venv/bin/ruff check --select E9,F63,F7,F82,I src tests
+
+      - name: Run pytest test suite
+        run: .venv/bin/python -m pytest -ra -v tests
+
+  postgis-integration:
+    name: PostGIS Integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgis:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: gis
+          POSTGRES_PASSWORD: gis
+          POSTGRES_DB: vicgis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gis -d vicgis_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system GDAL, PostgreSQL client, and Python venv
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal python3-venv postgresql-client
+
+      - name: Create virtual environment inheriting system GDAL
+        run: /usr/bin/python3 -m venv --system-site-packages .venv
+
+      - name: Install project and dev dependencies
+        run: |
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e '.[dev]'
+
+      - name: Verify GDAL PostgreSQL OGR driver
+        run: ogrinfo --formats | grep -Eq '^[[:space:]]*PostgreSQL[[:space:]]'
+
+      - name: Run isolated PostGIS integration suite
+        env:
+          CI: "true"
+          REQUIRE_POSTGIS_INTEGRATION: "true"
+          VICGIS_TEST_DSN: postgresql://gis:gis@localhost:5432/vicgis_test
+        run: .venv/bin/python -m pytest -ra -v tests/test_postgis_integration.py

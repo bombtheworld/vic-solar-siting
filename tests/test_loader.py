@@ -71,8 +71,14 @@ def _extract_create_table_block(norm_sql: str, table_name: str) -> str:
     return match.group(1)
 
 
-def _run_loader(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_loader(
+    args: list[str],
+    *,
+    clear_dsn_env: bool = False,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
+    if clear_dsn_env:
+        env.pop("VICGIS_DSN", None)
     env.setdefault("PYTHONUNBUFFERED", "1")
     return subprocess.run(
         [sys.executable, str(LOADER_SCRIPT), *args],
@@ -220,25 +226,7 @@ class TestInitSchemasSql(unittest.TestCase):
 
 
 class TestLoadPostgisCli(unittest.TestCase):
-    def test_loader_script_exists(self) -> None:
-        self.assertTrue(LOADER_SCRIPT.is_file(), f"Missing {LOADER_SCRIPT}")
-
-    def test_dry_run_real_gpkgs_builds_ogr2ogr_commands_without_db_connection(self) -> None:
-        self.assertTrue(ZONES_GPKG.is_file(), f"Missing real zones GPKG: {ZONES_GPKG}")
-        self.assertTrue(OVERLAYS_GPKG.is_file(), f"Missing real overlays GPKG: {OVERLAYS_GPKG}")
-
-        # Point --pg-dsn at a closed port to verify --dry-run does not attempt a TCP connection.
-        result = _run_loader(
-            [
-                "--zones-gpkg",
-                str(ZONES_GPKG),
-                "--overlays-gpkg",
-                str(OVERLAYS_GPKG),
-                "--pg-dsn",
-                "postgresql://gis:gis@127.0.0.1:59999/vicgis",
-                "--dry-run",
-            ]
-        )
+    def _assert_dry_run_output(self, result: subprocess.CompletedProcess[str]) -> str:
         combined = f"{result.stdout}\n{result.stderr}"
         self.assertEqual(result.returncode, 0, f"--dry-run failed:\n{combined}")
 
@@ -265,24 +253,102 @@ class TestLoadPostgisCli(unittest.TestCase):
                 rf"-nln['\",\s]+{layer_name}\b",
                 f"Expected '-nln {layer_name}' in --dry-run output:\n{combined}",
             )
+        return combined
+
+    def test_loader_script_exists(self) -> None:
+        self.assertTrue(LOADER_SCRIPT.is_file(), f"Missing {LOADER_SCRIPT}")
+
+    def test_dry_run_synthetic_gpkgs_builds_ogr2ogr_commands_without_db_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zones_gpkg = _create_synthetic_gpkg(
+                tmp / "zones.gpkg", layer_name="planning_zones", epsg=7844
+            )
+            overlays_gpkg = _create_synthetic_gpkg(
+                tmp / "overlays.gpkg", layer_name="planning_overlays", epsg=7844
+            )
+
+            # Point --pg-dsn at a closed port to verify --dry-run does not open a TCP socket.
+            result = _run_loader(
+                [
+                    "--zones-gpkg",
+                    str(zones_gpkg),
+                    "--overlays-gpkg",
+                    str(overlays_gpkg),
+                    "--pg-dsn",
+                    "postgresql://gis:gis@127.0.0.1:59999/vicgis",
+                    "--dry-run",
+                ]
+            )
+            self._assert_dry_run_output(result)
+
+    @unittest.skipUnless(
+        ZONES_GPKG.is_file() and OVERLAYS_GPKG.is_file(),
+        "Real Bendigo GeoPackages not present",
+    )
+    def test_dry_run_real_gpkgs_builds_ogr2ogr_commands_without_db_connection(self) -> None:
+        self.assertTrue(ZONES_GPKG.is_file(), f"Missing real zones GPKG: {ZONES_GPKG}")
+        self.assertTrue(OVERLAYS_GPKG.is_file(), f"Missing real overlays GPKG: {OVERLAYS_GPKG}")
+
+        # Point --pg-dsn at a closed port to verify --dry-run does not attempt a TCP connection.
+        result = _run_loader(
+            [
+                "--zones-gpkg",
+                str(ZONES_GPKG),
+                "--overlays-gpkg",
+                str(OVERLAYS_GPKG),
+                "--pg-dsn",
+                "postgresql://gis:gis@127.0.0.1:59999/vicgis",
+                "--dry-run",
+            ]
+        )
+        self._assert_dry_run_output(result)
 
     def test_default_dsn_matches_docker_compose(self) -> None:
-        result = _run_loader(["--dry-run"])
-        combined = f"{result.stdout}\n{result.stderr}"
-        self.assertEqual(result.returncode, 0, f"Default --dry-run failed:\n{combined}")
-        self.assertIn("vicgis", combined, f"Expected default DB 'vicgis' in dry-run output:\n{combined}")
-        self.assertIn("5432", combined, f"Expected default port '5432' in dry-run output:\n{combined}")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zones_gpkg = _create_synthetic_gpkg(
+                tmp / "zones.gpkg", layer_name="planning_zones", epsg=7844
+            )
+            overlays_gpkg = _create_synthetic_gpkg(
+                tmp / "overlays.gpkg", layer_name="planning_overlays", epsg=7844
+            )
+            result = _run_loader(
+                [
+                    "--zones-gpkg",
+                    str(zones_gpkg),
+                    "--overlays-gpkg",
+                    str(overlays_gpkg),
+                    "--dry-run",
+                ],
+                clear_dsn_env=True,
+            )
+            combined = self._assert_dry_run_output(result)
+            self.assertIn(
+                "vicgis",
+                combined,
+                f"Expected default DB 'vicgis' in dry-run output:\n{combined}",
+            )
+            self.assertIn(
+                "5432",
+                combined,
+                f"Expected default port '5432' in dry-run output:\n{combined}",
+            )
 
     def test_preflight_rejects_missing_file(self) -> None:
         self.assertTrue(LOADER_SCRIPT.is_file(), f"Missing {LOADER_SCRIPT}")
         with tempfile.TemporaryDirectory() as tmpdir:
-            missing_gpkg = Path(tmpdir) / "does_not_exist.gpkg"
+            tmp = Path(tmpdir)
+            missing_gpkg = tmp / "does_not_exist.gpkg"
+            valid_overlays = _create_synthetic_gpkg(
+                tmp / "overlays.gpkg", layer_name="planning_overlays", epsg=7844
+            )
             result = _run_loader(
                 [
                     "--zones-gpkg",
                     str(missing_gpkg),
                     "--overlays-gpkg",
-                    str(OVERLAYS_GPKG),
+                    str(valid_overlays),
                     "--dry-run",
                 ]
             )
@@ -293,39 +359,81 @@ class TestLoadPostgisCli(unittest.TestCase):
     def test_preflight_rejects_missing_layer(self) -> None:
         self.assertTrue(LOADER_SCRIPT.is_file(), f"Missing {LOADER_SCRIPT}")
         with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            valid_zones = _create_synthetic_gpkg(
+                tmp / "zones.gpkg", layer_name="planning_zones", epsg=7844
+            )
+            valid_overlays = _create_synthetic_gpkg(
+                tmp / "overlays.gpkg", layer_name="planning_overlays", epsg=7844
+            )
             wrong_layer_gpkg = _create_synthetic_gpkg(
-                Path(tmpdir) / "wrong_layer.gpkg", layer_name="wrong_layer", epsg=7844
+                tmp / "wrong_layer.gpkg", layer_name="wrong_layer", epsg=7844
             )
             cases = [
-                ("zones", ["--zones-gpkg", str(wrong_layer_gpkg), "--overlays-gpkg", str(OVERLAYS_GPKG)], "planning_zones"),
-                ("overlays", ["--zones-gpkg", str(ZONES_GPKG), "--overlays-gpkg", str(wrong_layer_gpkg)], "planning_overlays"),
+                (
+                    "zones",
+                    ["--zones-gpkg", str(wrong_layer_gpkg), "--overlays-gpkg", str(valid_overlays)],
+                    "planning_zones",
+                ),
+                (
+                    "overlays",
+                    ["--zones-gpkg", str(valid_zones), "--overlays-gpkg", str(wrong_layer_gpkg)],
+                    "planning_overlays",
+                ),
             ]
             for label, extra_args, expected_layer in cases:
                 with self.subTest(target=label):
                     result = _run_loader([*extra_args, "--dry-run"])
                     combined = f"{result.stdout}\n{result.stderr}"
-                    self.assertNotEqual(result.returncode, 0, f"Expected non-zero exit for missing {expected_layer}")
+                    self.assertNotEqual(
+                        result.returncode,
+                        0,
+                        f"Expected non-zero exit for missing {expected_layer}",
+                    )
                     self.assertIn(expected_layer, combined)
 
     def test_preflight_rejects_wrong_srs_4326(self) -> None:
         self.assertTrue(LOADER_SCRIPT.is_file(), f"Missing {LOADER_SCRIPT}")
         with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            valid_zones = _create_synthetic_gpkg(
+                tmp / "zones.gpkg", layer_name="planning_zones", epsg=7844
+            )
+            valid_overlays = _create_synthetic_gpkg(
+                tmp / "overlays.gpkg", layer_name="planning_overlays", epsg=7844
+            )
             for label, flag, layer_name in (
                 ("zones", "--zones-gpkg", "planning_zones"),
                 ("overlays", "--overlays-gpkg", "planning_overlays"),
             ):
                 with self.subTest(target=label):
                     bad_srs_gpkg = _create_synthetic_gpkg(
-                        Path(tmpdir) / f"bad_srs_{label}.gpkg", layer_name=layer_name, epsg=4326
+                        tmp / f"bad_srs_{label}.gpkg", layer_name=layer_name, epsg=4326
                     )
                     args = (
-                        ["--zones-gpkg", str(bad_srs_gpkg), "--overlays-gpkg", str(OVERLAYS_GPKG), "--dry-run"]
+                        [
+                            "--zones-gpkg",
+                            str(bad_srs_gpkg),
+                            "--overlays-gpkg",
+                            str(valid_overlays),
+                            "--dry-run",
+                        ]
                         if flag == "--zones-gpkg"
-                        else ["--zones-gpkg", str(ZONES_GPKG), "--overlays-gpkg", str(bad_srs_gpkg), "--dry-run"]
+                        else [
+                            "--zones-gpkg",
+                            str(valid_zones),
+                            "--overlays-gpkg",
+                            str(bad_srs_gpkg),
+                            "--dry-run",
+                        ]
                     )
                     result = _run_loader(args)
                     combined = f"{result.stdout}\n{result.stderr}"
-                    self.assertNotEqual(result.returncode, 0, f"Expected non-zero exit for EPSG:4326 {label}")
+                    self.assertNotEqual(
+                        result.returncode,
+                        0,
+                        f"Expected non-zero exit for EPSG:4326 {label}",
+                    )
                     self.assertRegex(combined, re.compile(r"7844|4326|SRS|CRS", re.IGNORECASE))
 
 

@@ -565,6 +565,10 @@ class TestSuitabilitySynthetic(unittest.TestCase):
             self.assertLessEqual(float(site["soft_overlay_overlap_ha"]), float(site["area_ha"]))
 
 
+@unittest.skipUnless(
+    ZONES_GPKG.is_file() and OVERLAYS_GPKG.is_file(),
+    "Real Bendigo GeoPackages not present",
+)
 class TestSuitabilityRealBendigo(unittest.TestCase):
     def test_real_bendigo_end_to_end_parity(self) -> None:
         self.assertTrue(SUITABILITY_SCRIPT.is_file(), f"Missing {SUITABILITY_SCRIPT}")
