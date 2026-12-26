@@ -111,6 +111,7 @@ vic-solar-siting/
 ├── src/
 │   ├── fetch_vicmap.py           # Paginated Vicmap VaaS API downloader + ogr2ogr merge
 │   ├── fetch_grid.py             # GA Electricity Infrastructure REST ingestion + PostGIS load
+│   ├── fetch_dem.py              # DEA 1s DEM-S COG clip + EPSG:7855 slope/aspect derivation
 │   ├── load_postgis.py           # Pre-flight GPKG validator, schema init & ogr2ogr loader
 │   ├── suitability.py            # Offline GDAL/OGR parity engine & PostGIS SQL runner
 │   ├── run_dq.py                 # Automated DQ runner (local GPKG & PostGIS) + JSON report
@@ -121,6 +122,7 @@ vic-solar-siting/
     ├── test_dq.py                # Synthetic failure-injection & Bendigo DQ tests
     ├── test_api.py               # FastAPI contract, CRS-guard & failure-mode tests
     ├── test_grid.py              # GA grid ingestion, TTL cache, atomic merge & parity tests
+    ├── test_dem.py               # Analytical slope/aspect, COG clip cache & Bendigo DEM tests
     └── test_postgis_integration.py # Opt-in isolated (*_test) live PostGIS integration suite
 ```
 
@@ -130,7 +132,7 @@ vic-solar-siting/
 
 ### Prerequisites
 
-- **Python `>= 3.11`** with GDAL/OGR bindings (`osgeo.ogr`, `osgeo.osr`) and CLI tools (`ogr2ogr`, `ogrinfo`, `psql`):
+- **Python `>= 3.11`** with GDAL/OGR bindings (`osgeo.gdal`, `osgeo.ogr`, `osgeo.osr`), `numpy` (bundled with GDAL Python packages), and CLI tools (`ogr2ogr`, `ogrinfo`, `gdal_translate`, `gdalwarp`, `gdaldem`, `psql`):
   ```bash
   # macOS (Homebrew)
   brew install gdal libpq spatialite-tools
@@ -168,6 +170,9 @@ python3 src/run_dq.py --mode postgis --strict
 
 # Phase 2 (Task 2.1): ingest GA Substations & Transmission Lines (envelope + 50 km in EPSG:7855)
 python3 src/fetch_grid.py --load-postgis
+
+# Phase 2 (Task 2.2): stream-clip DEA 1s DEM-S COG (envelope + 2 km) & derive EPSG:7855 30 m slope/aspect
+python3 src/fetch_dem.py
 ```
 
 *(Override the default connection string `postgresql://gis:gis@localhost:5432/vicgis` via `--pg-dsn` or `VICGIS_DSN`.)*
@@ -182,7 +187,7 @@ pytest -ra -v tests
 python3 -m unittest discover -s tests -v
 ```
 
-All unit, API contract, and ingestion tests (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`, `tests/test_api.py`, `tests/test_grid.py`) run cleanly offline against synthetic fixtures and, when present locally, verify Greater Bendigo real-data parity; `tests/test_postgis_integration.py` runs when an isolated `*_test` `VICGIS_TEST_DSN` is provided (and automatically in GitHub Actions CI).
+All unit, API contract, and ingestion tests (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`, `tests/test_api.py`, `tests/test_grid.py`, `tests/test_dem.py`) run cleanly offline against synthetic fixtures and, when present locally, verify Greater Bendigo real-data parity; `tests/test_postgis_integration.py` runs when an isolated `*_test` `VICGIS_TEST_DSN` is provided (and automatically in GitHub Actions CI).
 
 ### 4. Read-Only FastAPI Service & CI Quality Gate
 
@@ -202,7 +207,9 @@ Project execution is governed by explicit milestone gates documented in [`docs/p
 
 - **Phase 1 (Complete; Offline, Live PostGIS & CI Verified)** — *Greater Bendigo Planning Suitability, API & CI Foundation*: Reproducible Vicmap ingestion, CRS-enforced PostGIS/GDAL suitability screening (`112` sites / `104,187.51 ha`), 22-check automated DQ governance (`0` critical failures), typed read-only FastAPI service, and two-job GitHub Actions CI.
 - **Phase 2 (In Progress)** — *Multi-Criteria Engineering, Terrain & Grid Integration*:
-  - **Complete**: Task 2.0 gate sync & Task 2.1 Geoscience Australia grid ingestion (`src/fetch_grid.py`: `24` substations + `55` transmission lines over the `EPSG:7855` +50 km bounding envelope, loaded into `raw.grid_*`).
-  - **Next**: Digital Earth Australia 1s `DEM-S` slope/aspect extraction, Effective Buildable Footprint + dual-mode Solar (`>= 50 ha`) vs. standalone BESS (`>= 2 ha`) scoring, weighted MCDA ranking, Phase 2 DQ checks, and Top-10 analytical map.
+  - **Complete**:
+    - Task 2.0–2.1: Geoscience Australia grid ingestion (`src/fetch_grid.py`: `24` substations + `55` transmission lines over the `EPSG:7855` +50 km bounding envelope, loaded into `raw.grid_*`).
+    - Task 2.2: Digital Earth Australia 1s `DEM-S` COG stream-clipping (`src/fetch_dem.py`, envelope +2 km -> `EPSG:7855` `30 m` DEM, Horn percent slope, and Southern-Hemisphere aspect without `-zero_for_flat`; Greater Bendigo baseline: `100.0–744.26 m`, `80.64%` `<= 5%` slope, `53.36%` flat or north-facing).
+  - **Next (P0 Core)**: Dual-mode Solar (`>= 50 ha`) vs. standalone BESS (`>= 2 ha`) candidate pools, Effective Buildable Footprint algorithm, weighted MCDA ranking + sensitivity analysis, Phase 2 DQ checks, and Top-10 analytical map.
 - **Phase 2.5 (Planned Optional Extension)** — *Read-Only Geospatial MCP & AI Evaluation*: Shared deterministic query module exposed to both FastAPI and a thin read-only MCP adapter (`search_sites`, `compare_sites`, `get_quality_report`) backed by a structured offline eval suite (`evals/`).
 - **Phase 3 (Planned)** — *Cloud Infrastructure, Cloud-Native Exports & Orchestration*: Terraform-provisioned PostgreSQL/PostGIS and S3 in Australian AWS regions (`ap-southeast-4` / `ap-southeast-2`), GeoParquet/DuckDB analytical exports, and scheduled VaaS refresh with DQ alerting.
