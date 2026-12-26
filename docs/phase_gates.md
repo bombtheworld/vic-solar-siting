@@ -29,13 +29,14 @@ Every phase must preserve these non-negotiable engineering standards:
   - PostGIS schema initialization (`sql/00_init_schemas.sql`) and pre-flight validated GeoPackage loader (`src/load_postgis.py`).
   - Phase 1 statutory suitability pipeline (`sql/02_suitability_phase1.sql` and offline GDAL/OGR parity engine `src/suitability.py`) screening `FZ1`/`FZ2`/`FZ3` against 13 hard-exclusion overlay schemes (`AEO`, `BAO`, `BMO`, `EAO`, `EMO`, `ESO`, `FO`, `HO`, `LSIO`, `PAO`, `SBO`, `SMO`, `VPO`), exploding contiguous polygons `>= 50.0 ha`, and tagging intersecting advisory overlays (`soft_overlay_codes`, `soft_overlay_overlap_ha`).
   - Automated 22-check DQ & topology suite (`sql/03_dq_checks.sql` and `src/run_dq.py`) persisting `qa.dq_runs`, `qa.dq_check_results`, and JSON report output (`data/processed/dq_report_phase1.json`).
-  - Offline `unittest` acceptance suites (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`).
+  - Offline `unittest` & `pytest` acceptance suites (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`, `tests/test_api.py`, `tests/test_grid.py`), plus opt-in live PostGIS integration tests (`tests/test_postgis_integration.py`).
+  - Typed read-only FastAPI service (`src/api.py`) and two-job GitHub Actions CI workflow (`.github/workflows/ci.yml`: `Lint & Unit Tests` + isolated `postgis/postgis:16-3.4` `PostGIS Integration`).
   - Portfolio documentation (`README.md`) and phase gate governance (`docs/phase_gates.md`).
 - **Out of Scope (Stop Boundary)**:
-  - DEM elevation/slope/aspect filtering (`ELVIS` / Vicmap Elevation).
-  - AEMO transmission lines, terminal stations, and zone substation proximity/capacity scoring.
+  - DEM elevation/slope/aspect filtering (`ELVIS` / Digital Earth Australia DEM-S).
+  - Electricity transmission lines and substation proximity/scoring (`Geoscience Australia` / `AEMO`).
   - DEECA native vegetation / protected areas, Vicmap Transport road buffers, Agriculture Victoria VLUIS.
-  - Cloud provisioning (AWS RDS/S3/Terraform), CI/CD pipelines, or web map tile servers.
+  - Cloud provisioning (AWS RDS/S3/Terraform) or scheduled cloud orchestration.
 
 ### Measurable Acceptance Criteria & Completion Conditions
 
@@ -48,9 +49,9 @@ Every phase must preserve these non-negotiable engineering standards:
 | `P1-TESTS` | Automated test & SQL contract coverage | `python3 -m unittest discover -s tests -v` | All tests pass offline with `0` failures/errors |
 | `P1-HYGIENE` | Incremental commits & repo privacy | `git log --all --full-history --name-status`, `git status` | Focused milestone commits; zero exposure of `PROJECT_NOTES.md`, `data/`, or `.env` |
 
-### Environment Verification Distinction (Offline vs. Live PostGIS)
-- **Offline / Local GDAL/OGR Verification**: Executed using `tests/test_*.py` (33/33 passing), `src/suitability.py --mode local`, and `src/run_dq.py --mode local --strict` against `data/raw/*.gpkg`.
-- **Host Live PostGIS Verification**: Executed end-to-end against PostgreSQL 16 + PostGIS 3.4 (`vicgis`) via `docker compose up -d`, `src/load_postgis.py`, `src/suitability.py --mode postgis`, and `src/run_dq.py --mode postgis --strict` (`overall_status = PASS`, `22` checks, `0` critical failures, `112` sites, `min_area = 50.0601 ha`, exact parity with offline GDAL/OGR outputs).
+### Environment Verification Distinction (Offline vs. Live PostGIS & CI)
+- **Offline / Local GDAL/OGR Verification**: Executed via `pytest -ra -v tests` (and zero-venv `python3 -m unittest discover`), `src/suitability.py --mode local`, and `src/run_dq.py --mode local --strict` against `data/raw/*.gpkg` (`tests/test_postgis_integration.py` skips locally unless an isolated `*_test` `VICGIS_TEST_DSN` is explicitly provided; all active offline suites pass with `0` failures/errors).
+- **Host Live PostGIS & Cloud CI Verification**: Executed end-to-end against PostgreSQL 16 + PostGIS 3.4 (`vicgis`) via `docker compose up -d`, `src/load_postgis.py`, `src/suitability.py --mode postgis`, and `src/run_dq.py --mode postgis --strict` (`overall_status = PASS`, `22` checks, `0` critical failures, `112` sites, `min_area = 50.0601 ha`, exact parity with offline GDAL/OGR outputs), plus automated GitHub Actions CI (`.github/workflows/ci.yml`) running synthetic unit/API tests and an isolated `vicgis_test` PostGIS container on every push to `main` and pull request.
 
 ---
 
@@ -62,20 +63,27 @@ Phase 2 begins **only after**:
 2. External Phase 2 input datasets (e.g., ELVIS / Vicmap DEM, AEMO transmission/substation layers, optional transport/land-use layers) are explicitly sourced and approved for download.
 
 ### Planned Scope & Deliverables
-- **Data Ingestion**:
-  - Terrain elevation / slope raster ingestion (1 m–10 m DEM) with zonal slope statistics (`<= 5%` preferred utility-scale solar threshold) and terrain-derived buildable masks.
-  - AEMO transmission lines, zone/terminal substations, and Vicmap Transport road network ingestion into `raw.*` (`EPSG:7844`).
-- **Engineering & Analytical Scoring (`processed.candidate_sites_scored`)**:
-  - `EPSG:7855` distance metrics to nearest substation, transmission corridor, and sealed road access.
-  - Weighted Multi-Criteria Decision Analysis (MCDA) scoring and Top-10 ranked Greater Bendigo candidate sites table.
-  - Optional advanced siting module (selected at Phase 2 kickoff): e.g., morphological effective packable MW footprint (accounting for array setbacks/fragmented corridors such as `site_id=1`), constraint-aware least-cost grid connection routing, or Monte Carlo MCDA weight-sensitivity stability analysis.
-- **Outputs & QA**:
-  - Automated Phase 2 DQ checks (raster CRS/nodata/bounds validation, network connectivity/null-distance checks, score normalization `[0, 1]` bounds).
-  - Static cartographic / analytical visual outputs (`docs/` or `notebooks/`) summarizing Top-10 ranked sites.
+- **Data Ingestion (P0)**:
+  - Geoscience Australia / AEMO-sourced Electricity Infrastructure (`raw.grid_substations`, `raw.grid_transmission_lines`) ingested via REST API over the LGA + 50 km metric buffer into `EPSG:7844`.
+  - Digital Earth Australia / Geoscience Australia 1-second Smoothed DEM (`DEM-S` Cloud-Optimized GeoTIFF) clipped over Greater Bendigo, deriving `EPSG:7855` slope (`<= 5%` preferred utility-scale solar threshold) and north-facing aspect statistics.
+- **Dual-Mode Candidate Derivation & Flagship Algorithm (P0 + P1)**:
+  - **Technology-Specific Area Thresholds**: Utility-scale **Solar** retains `>= 50.0 ha` contiguous polygons (`processed.candidate_solar_sites`); standalone **BESS** candidates (`>= 2.0 ha`) are derived directly from the unfiltered post-exclusion `FZ*` difference geometry so substation-adjacent `2–49 ha` parcels are not dropped by Phase 1's `50 ha` filter.
+  - **Flagship Algorithm (P1)**: Morphological **Effective Buildable Footprint** in `EPSG:7855` (removing narrow dendritic corridors such as `site_id=1`, `8,641 ha` with Polsby-Popper `0.0536`, vs. compact `site_id=2`, `8,349 ha` with `0.6774`) plus transparent Solar vs. BESS suitability scoring (explicitly distinguishing geometric proximity from actual electrical hosting capacity).
+  - **Weighted MCDA & Optional Sensitivity (P0 + P2)**: Reproducible MCDA ranking (`processed.candidate_sites_scored`), Top-10 ranked Greater Bendigo sites table, optional Monte Carlo weight-sensitivity stability check (P2); least-cost transmission routing and electrical load-flow modeling remain deferred (P3).
+- **Outputs & QA (P0)**:
+  - Automated Phase 2 DQ checks (grid/raster CRS, nodata/bounds validation, null-distance checks, score `[0, 1]` bounds) integrated into CI.
+  - Static cartographic / analytical map (`docs/`) summarizing Top-10 ranked sites.
 
 ### Exit Gate & Stop Condition
 - **Exit Gate**: Top-10 scored sites table, reproducible SQL/Python scoring pipeline, Phase 2 DQ checks (`critical_failures == 0`), and static portfolio map verified with unit/integration tests.
-- **Stop Condition**: Do **not** provision cloud infrastructure, automated CI/CD runners, or live web services during Phase 2.
+- **Stop Condition**: Do **not** provision AWS cloud infrastructure during Phase 2.
+
+---
+
+## 3.5 Phase 2.5 (Optional Lightweight Extension) — Read-Only Geospatial MCP & AI Evaluation
+
+- **Entry Gate**: Phase 2 scored schema and DQ gates are frozen and passing.
+- **Scope**: Extract shared deterministic Python query functions consumed by both `src/api.py` and a thin read-only MCP adapter (`src/mcp_server.py` exposing `search_sites`, `compare_sites`, and `get_quality_report`), accompanied by a structured evaluation suite (`evals/`) verifying tool selection, numeric/unit accuracy, and refusal of unsupported claims without placing paid LLM calls inside mandatory CI.
 
 ---
 
@@ -87,9 +95,9 @@ Phase 3 begins **only after**:
 2. Any external cloud account usage, AWS resource provisioning (and associated cost estimates), and scheduled ingestion endpoints are explicitly reviewed and approved before `terraform apply`.
 
 ### Planned Scope & Deliverables
-- **Infrastructure as Code**: Terraform module provisioning managed PostgreSQL/PostGIS + object storage (`S3`) cleanly separated from local dev credentials.
+- **Infrastructure as Code**: Terraform module provisioning managed PostgreSQL/PostGIS (or single-node EC2 Docker) + object storage (`S3`) in Australian AWS regions (`ap-southeast-4` Melbourne / `ap-southeast-2` Sydney), cleanly separated from local dev credentials and guarded by AWS Budgets alerts.
 - **Cloud-Native Spatial Analytics**: GeoParquet exports of `processed.*` layers alongside DuckDB spatial verification queries for serverless/columnar portfolio interoperability.
-- **Automation & Monitoring**: CI/CD test + SQL/ruff lint workflow, scheduled Vicmap VaaS refresh pipeline, and automated DQ alerting (`qa.dq_runs` failure notifications).
+- **Extended Automation & Monitoring**: Expand existing GitHub Actions CI with Phase 2/3 checks, scheduled Vicmap VaaS refresh pipeline, and automated DQ alerting (`qa.dq_runs` failure notifications).
 - **Portfolio Showcase**: Published static/cloud map artifacts and reproducible deployment guide.
 
 ### Exit Gate & Stop Condition
