@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -73,7 +74,7 @@ def _create_synthetic_zones_gpkg(path: Path, epsg: int = OUT_SR) -> Path:
     return path
 
 
-def _substation_esrijson_page(objectids: list[int]) -> dict:
+def _substation_esrijson_page(objectids: list[int], voltage_kv: int = 220) -> dict:
     return {
         "displayFieldName": "feature_name",
         "geometryType": "esriGeometryPoint",
@@ -91,7 +92,7 @@ def _substation_esrijson_page(objectids: list[int]) -> dict:
                     "objectid": oid,
                     "feature_name": f"Substation_{oid}",
                     "status": "Operational",
-                    "voltage_kv": 220,
+                    "voltage_kv": voltage_kv,
                     "state": "VIC",
                 },
                 "geometry": {"x": 144.25 + 0.01 * idx, "y": -36.78 + 0.01 * idx},
@@ -353,6 +354,188 @@ class TestPaginationRetriesAndMerge(unittest.TestCase):
             self.assertEqual(summary.invalid_geom_count, 0)
             self.assertEqual(summary.voltage_field, "capacity_kv")
             self.assertEqual(summary.voltage_counts, {"220": 2})
+
+    def test_merge_preserves_existing_gpkg_when_conversion_or_validation_fails(self) -> None:
+        spec = LAYERS["grid_substations"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            good_page = tmp / "good_page_000.esrijson"
+            good_page.write_text(json.dumps(_substation_esrijson_page([1, 2])), encoding="utf-8")
+            out_gpkg = tmp / "bendigo_grid_substations.gpkg"
+
+            # First create a valid existing GeoPackage and capture its exact bytes.
+            merge_pages_to_gpkg(spec=spec, pages=[good_page], out_gpkg=out_gpkg)
+            original_bytes = out_gpkg.read_bytes()
+
+            # Simulate an ogr2ogr failure using a corrupt page file.
+            corrupt_page = tmp / "corrupt_page_000.esrijson"
+            corrupt_page.write_text("{not valid esrijson", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                merge_pages_to_gpkg(spec=spec, pages=[corrupt_page], out_gpkg=out_gpkg)
+
+            self.assertTrue(out_gpkg.is_file())
+            self.assertEqual(out_gpkg.read_bytes(), original_bytes)
+
+            # Simulate a post-merge validation failure (null geometry) and verify preservation.
+            null_geom_payload = _substation_esrijson_page([99])
+            null_geom_payload["features"][0]["geometry"] = None
+            null_geom_page = tmp / "null_geom_page_000.esrijson"
+            null_geom_page.write_text(json.dumps(null_geom_payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                merge_pages_to_gpkg(spec=spec, pages=[null_geom_page], out_gpkg=out_gpkg)
+
+            # Original GeoPackage must still exist untouched, with no leftover temp dirs/files.
+            self.assertTrue(out_gpkg.is_file())
+            self.assertEqual(out_gpkg.read_bytes(), original_bytes)
+            leftovers = [p.name for p in tmp.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftovers, [])
+
+    def test_cache_ttl_expiration_and_zero_ttl_refresh_same_count_updates(self) -> None:
+        spec = LAYERS["grid_substations"]
+        bbox = (143.5, -37.4, 145.4, -35.9)
+        state = {"voltage": 66}
+        calls: list[str] = []
+
+        def fake_urlopen(req: object, timeout: int = 90) -> _FakeUrlopenResp:
+            url = getattr(req, "full_url", str(req))
+            calls.append(url)
+            if "returnCountOnly=true" in url:
+                return _FakeUrlopenResp({"count": 3})
+            if "resultOffset=0" in url:
+                return _FakeUrlopenResp(
+                    _substation_esrijson_page([10, 20], voltage_kv=state["voltage"])
+                )
+            return _FakeUrlopenResp(_substation_esrijson_page([30], voltage_kv=state["voltage"]))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pages_dir = Path(tmpdir) / "pages"
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res_initial = fetch_grid_layer_pages(
+                    spec=spec, bbox=bbox, out_dir=pages_dir, page_size=2, cache_ttl_hours=24.0
+                )
+                self.assertEqual(len(res_initial.page_paths), 2)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(
+                    json.loads(res_initial.page_paths[0].read_text(encoding="utf-8"))["features"][
+                        0
+                    ]["attributes"]["voltage_kv"],
+                    66,
+                )
+
+                # Simulate upstream edit with identical total count (3) and only page 1 expired:
+                # whole snapshot must refresh so page 0 and page 1 never mix snapshots.
+                state["voltage"] = 220
+                expired_ts = time.time() - 25 * 3600
+                os.utime(res_initial.page_paths[1], (expired_ts, expired_ts))
+
+                calls.clear()
+                res_refreshed = fetch_grid_layer_pages(
+                    spec=spec, bbox=bbox, out_dir=pages_dir, page_size=2, cache_ttl_hours=24.0
+                )
+                self.assertEqual(len(calls), 3)
+                for p in res_refreshed.page_paths:
+                    self.assertEqual(
+                        json.loads(p.read_text(encoding="utf-8"))["features"][0]["attributes"][
+                            "voltage_kv"
+                        ],
+                        220,
+                    )
+
+                # Explicit --cache-ttl-hours 0 always bypasses fresh cache even seconds later.
+                state["voltage"] = 330
+                calls.clear()
+                res_zero_ttl = fetch_grid_layer_pages(
+                    spec=spec, bbox=bbox, out_dir=pages_dir, page_size=2, cache_ttl_hours=0.0
+                )
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(
+                    json.loads(res_zero_ttl.page_paths[0].read_text(encoding="utf-8"))[
+                        "features"
+                    ][0]["attributes"]["voltage_kv"],
+                    330,
+                )
+
+                with self.assertRaises(ValueError):
+                    fetch_grid_layer_pages(
+                        spec=spec, bbox=bbox, out_dir=pages_dir, page_size=2, cache_ttl_hours=-1.0
+                    )
+
+    def test_interrupted_multipage_refresh_never_leaves_mixed_snapshot(self) -> None:
+        spec = LAYERS["grid_substations"]
+        bbox = (143.5, -37.4, 145.4, -35.9)
+        state = {"voltage": 66, "fail_page_1": False}
+
+        def fake_urlopen(req: object, timeout: int = 90) -> _FakeUrlopenResp:
+            url = getattr(req, "full_url", str(req))
+            if "returnCountOnly=true" in url:
+                return _FakeUrlopenResp({"count": 3})
+            if "resultOffset=0" in url:
+                return _FakeUrlopenResp(
+                    _substation_esrijson_page([10, 20], voltage_kv=state["voltage"])
+                )
+            if state["fail_page_1"]:
+                raise urllib.error.URLError("simulated mid-refresh network drop")
+            return _FakeUrlopenResp(_substation_esrijson_page([30], voltage_kv=state["voltage"]))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pages_dir = Path(tmpdir) / "pages"
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                mock.patch("time.sleep", return_value=None),
+            ):
+                # 1. Initial coherent snapshot (all 66 kV).
+                res_init = fetch_grid_layer_pages(
+                    spec=spec, bbox=bbox, out_dir=pages_dir, page_size=2, max_retries=1
+                )
+                self.assertEqual(len(res_init.page_paths), 2)
+
+                # 2. Start a forced refresh with updated attributes (220 kV), but fail on page 1.
+                state["voltage"] = 220
+                state["fail_page_1"] = True
+                with self.assertRaises(urllib.error.URLError):
+                    fetch_grid_layer_pages(
+                        spec=spec,
+                        bbox=bbox,
+                        out_dir=pages_dir,
+                        page_size=2,
+                        max_retries=1,
+                        force=True,
+                    )
+
+                # 3. Subsequent normal run must see the coherent unmixed 66 kV snapshot
+                #    (never new page 0 + old page 1) and zero leftover staging directories.
+                leftovers = [
+                    p.name for p in pages_dir.iterdir() if p.name.startswith(".") or "tmp" in p.name
+                ]
+                self.assertEqual(leftovers, [])
+                res_after_fail = fetch_grid_layer_pages(
+                    spec=spec, bbox=bbox, out_dir=pages_dir, page_size=2, max_retries=1
+                )
+                voltages = [
+                    json.loads(p.read_text(encoding="utf-8"))["features"][0]["attributes"][
+                        "voltage_kv"
+                    ]
+                    for p in res_after_fail.page_paths
+                ]
+                self.assertEqual(voltages, [66, 66])
+
+                # 4. Retrying forced refresh after network recovery publishes coherent 220 kV.
+                state["fail_page_1"] = False
+                res_retry = fetch_grid_layer_pages(
+                    spec=spec,
+                    bbox=bbox,
+                    out_dir=pages_dir,
+                    page_size=2,
+                    max_retries=1,
+                    force=True,
+                )
+                voltages_retry = [
+                    json.loads(p.read_text(encoding="utf-8"))["features"][0]["attributes"][
+                        "voltage_kv"
+                    ]
+                    for p in res_retry.page_paths
+                ]
+                self.assertEqual(voltages_retry, [220, 220])
 
 
 class TestPostgisCommandAndCliDryRun(unittest.TestCase):

@@ -64,7 +64,7 @@ Phase 2 begins **only after**:
 
 ### Planned Scope & Deliverables
 - **Data Ingestion (P0)**:
-  - Geoscience Australia / AEMO-sourced Electricity Infrastructure (`raw.grid_substations`, `raw.grid_transmission_lines`) ingested via REST API over the LGA + 50 km metric buffer into `EPSG:7844`.
+  - Geoscience Australia / AEMO-sourced Electricity Infrastructure (`raw.grid_substations`, `raw.grid_transmission_lines`) ingested via REST API over the Greater Bendigo LGA **bounding envelope expanded by 50 km in `EPSG:7855`** into `EPSG:7844` (capturing `24` substations and `55` transmission lines; `17` substations and `31` lines lie within `50 km` of the exact LGA polygon boundary, with identical nearest-grid distances across all `112` Phase 1 candidate sites). Page caches enforce a configurable freshness TTL (`--cache-ttl-hours`, default `24h`) and atomic temp-file GeoPackage replacement.
   - Digital Earth Australia / Geoscience Australia 1-second Smoothed DEM (`DEM-S` Cloud-Optimized GeoTIFF) clipped over Greater Bendigo, deriving `EPSG:7855` slope (`<= 5%` preferred utility-scale solar threshold) and north-facing aspect statistics.
 - **Dual-Mode Candidate Derivation & Flagship Algorithm (P0 + P1)**:
   - **Technology-Specific Area Thresholds**: Utility-scale **Solar** retains `>= 50.0 ha` contiguous polygons (`processed.candidate_solar_sites`); standalone **BESS** candidates (`>= 2.0 ha`) are derived directly from the unfiltered post-exclusion `FZ*` difference geometry so substation-adjacent `2–49 ha` parcels are not dropped by Phase 1's `50 ha` filter.

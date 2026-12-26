@@ -98,8 +98,9 @@ Latest verified run (`data/processed/dq_report_phase1.json`): **`overall_status 
 
 ```text
 vic-solar-siting/
+├── .github/workflows/ci.yml      # Two-job GitHub Actions CI (Lint/Unit + live PostGIS)
 ├── docker-compose.yml            # PostgreSQL 16 + PostGIS 3.4 container (db: vicgis)
-├── pyproject.toml                # Package metadata, psycopg dependency, pytest/ruff config
+├── pyproject.toml                # Package metadata, psycopg/FastAPI deps, pytest/ruff config
 ├── docs/
 │   └── phase_gates.md            # Phase 1–3 governance, acceptance criteria & stop gates
 ├── sql/
@@ -109,13 +110,18 @@ vic-solar-siting/
 │   └── 03_dq_checks.sql          # PostGIS 22-check DQ suite populating qa.dq_runs/results
 ├── src/
 │   ├── fetch_vicmap.py           # Paginated Vicmap VaaS API downloader + ogr2ogr merge
+│   ├── fetch_grid.py             # GA Electricity Infrastructure REST ingestion + PostGIS load
 │   ├── load_postgis.py           # Pre-flight GPKG validator, schema init & ogr2ogr loader
 │   ├── suitability.py            # Offline GDAL/OGR parity engine & PostGIS SQL runner
-│   └── run_dq.py                 # Automated DQ runner (local GPKG & PostGIS) + JSON report
+│   ├── run_dq.py                 # Automated DQ runner (local GPKG & PostGIS) + JSON report
+│   └── api.py                    # Read-only FastAPI service (/health, /sites, /dq/latest)
 └── tests/
-    ├── test_loader.py            # Milestone 1 CLI/DSN/SQL contract & pre-flight tests
-    ├── test_suitability.py       # Milestone 2 synthetic edge-case & Bendigo E2E tests
-    └── test_dq.py                # Milestone 3 synthetic failure-injection & Bendigo DQ tests
+    ├── test_loader.py            # CLI/DSN/SQL contract & pre-flight validation tests
+    ├── test_suitability.py       # Synthetic edge-case & Bendigo E2E suitability tests
+    ├── test_dq.py                # Synthetic failure-injection & Bendigo DQ tests
+    ├── test_api.py               # FastAPI contract, CRS-guard & failure-mode tests
+    ├── test_grid.py              # GA grid ingestion, TTL cache, atomic merge & parity tests
+    └── test_postgis_integration.py # Opt-in isolated (*_test) live PostGIS integration suite
 ```
 
 ---
@@ -159,6 +165,9 @@ python3 src/suitability.py --mode postgis
 
 # Execute Phase 1 DQ suite in PostGIS and export JSON report
 python3 src/run_dq.py --mode postgis --strict
+
+# Phase 2 (Task 2.1): ingest GA Substations & Transmission Lines (envelope + 50 km in EPSG:7855)
+python3 src/fetch_grid.py --load-postgis
 ```
 
 *(Override the default connection string `postgresql://gis:gis@localhost:5432/vicgis` via `--pg-dsn` or `VICGIS_DSN`.)*
@@ -166,10 +175,14 @@ python3 src/run_dq.py --mode postgis --strict
 ### 3. Run Automated Test Suite
 
 ```bash
+# Full suite (with FastAPI & pytest installed in .venv)
+pytest -ra -v tests
+
+# Zero-venv standard library compatibility run
 python3 -m unittest discover -s tests -v
 ```
 
-All unit and end-to-end acceptance tests (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`) run cleanly offline against synthetic edge cases and the Greater Bendigo GeoPackages.
+All unit, API contract, and ingestion tests (`tests/test_loader.py`, `tests/test_suitability.py`, `tests/test_dq.py`, `tests/test_api.py`, `tests/test_grid.py`) run cleanly offline against synthetic fixtures and, when present locally, verify Greater Bendigo real-data parity; `tests/test_postgis_integration.py` runs when an isolated `*_test` `VICGIS_TEST_DSN` is provided (and automatically in GitHub Actions CI).
 
 ### 4. Read-Only FastAPI Service & CI Quality Gate
 
@@ -187,6 +200,9 @@ uvicorn src.api:app --reload
 
 Project execution is governed by explicit milestone gates documented in [`docs/phase_gates.md`](docs/phase_gates.md):
 
-- **Phase 1 (Complete; Offline & Live PostGIS Verified)** — *Greater Bendigo Planning Suitability & Data Quality Foundation*: Reproducible ingestion, CRS-enforced PostGIS/GDAL suitability screening (`112` sites / `104,187.51 ha`), 22-check automated DQ governance (`0` critical failures), and full unit/acceptance test coverage (`docs/phase_gates.md` tracks Phase 2 entry gate).
-- **Phase 2 (Next)** — *Multi-Criteria Engineering, Terrain & Grid Integration*: DEM slope filtering (`<= 5%`), AEMO transmission/substation proximity in `EPSG:7855`, weighted multi-criteria suitability scoring, and ranked site maps.
-- **Phase 3 (Planned)** — *Cloud Infrastructure, Cloud-Native Exports & Orchestration*: Terraform-provisioned PostgreSQL/PostGIS, GeoParquet/DuckDB analytical exports, CI/CD checks, and scheduled VaaS refresh with DQ alerting.
+- **Phase 1 (Complete; Offline, Live PostGIS & CI Verified)** — *Greater Bendigo Planning Suitability, API & CI Foundation*: Reproducible Vicmap ingestion, CRS-enforced PostGIS/GDAL suitability screening (`112` sites / `104,187.51 ha`), 22-check automated DQ governance (`0` critical failures), typed read-only FastAPI service, and two-job GitHub Actions CI.
+- **Phase 2 (In Progress)** — *Multi-Criteria Engineering, Terrain & Grid Integration*:
+  - **Complete**: Task 2.0 gate sync & Task 2.1 Geoscience Australia grid ingestion (`src/fetch_grid.py`: `24` substations + `55` transmission lines over the `EPSG:7855` +50 km bounding envelope, loaded into `raw.grid_*`).
+  - **Next**: Digital Earth Australia 1s `DEM-S` slope/aspect extraction, Effective Buildable Footprint + dual-mode Solar (`>= 50 ha`) vs. standalone BESS (`>= 2 ha`) scoring, weighted MCDA ranking, Phase 2 DQ checks, and Top-10 analytical map.
+- **Phase 2.5 (Planned Optional Extension)** — *Read-Only Geospatial MCP & AI Evaluation*: Shared deterministic query module exposed to both FastAPI and a thin read-only MCP adapter (`search_sites`, `compare_sites`, `get_quality_report`) backed by a structured offline eval suite (`evals/`).
+- **Phase 3 (Planned)** — *Cloud Infrastructure, Cloud-Native Exports & Orchestration*: Terraform-provisioned PostgreSQL/PostGIS and S3 in Australian AWS regions (`ap-southeast-4` / `ap-southeast-2`), GeoParquet/DuckDB analytical exports, and scheduled VaaS refresh with DQ alerting.

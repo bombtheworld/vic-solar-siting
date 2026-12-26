@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -47,6 +48,7 @@ BASE_URL = (
 OUT_SR = 7844  # GDA2020 geographic (storage standard)
 DEFAULT_METRIC_SR = 7855  # GDA2020 / MGA Zone 55 (Greater Bendigo metric CRS)
 DEFAULT_BUFFER_KM = 50.0
+DEFAULT_CACHE_TTL_HOURS = 24.0
 # Canonical Greater Bendigo LGA EPSG:7844 extent (from raw bendigo_planning_zones.gpkg)
 # used as a deterministic fallback for data-free --dry-run runs.
 DEFAULT_BENDIGO_EXTENT_7844: tuple[float, float, float, float] = (
@@ -317,7 +319,12 @@ def compute_buffered_bbox_7844(
     buffer_km: float = DEFAULT_BUFFER_KM,
     metric_srid: int = DEFAULT_METRIC_SR,
 ) -> tuple[float, float, float, float]:
-    """Compute a metric-buffered EPSG:7844 bounding box from an EPSG:7844 GeoPackage layer."""
+    """Expand an EPSG:7844 layer's bounding envelope by `buffer_km` in a projected metre CRS.
+
+    Note: this expands the layer's rectangular bounding envelope (matching ArcGIS REST
+    `esriGeometryEnvelope` queries) rather than buffering the exact LGA polygon boundary.
+    Downstream PostGIS queries compute exact metric distances in `EPSG:7855`.
+    """
     _require_osgeo()
     if not math.isfinite(buffer_km) or buffer_km < 0.0:
         raise ValueError(f"buffer_km must be a non-negative finite number, got {buffer_km!r}.")
@@ -405,15 +412,56 @@ def fetch_json(url: str, max_retries: int = 5, timeout: int = 90) -> dict[str, A
     raise RuntimeError("Exceeded maximum retries")
 
 
-def is_valid_page(path: Path) -> bool:
-    """Return True when a cached EsriJSON page file exists and holds a non-empty feature list."""
-    if not path.is_file() or path.stat().st_size == 0:
+def is_valid_page(
+    path: Path,
+    max_age_hours: float | None = None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True when a cached EsriJSON page exists, is within TTL (if set), and is non-empty."""
+    if max_age_hours is not None:
+        if not math.isfinite(max_age_hours) or max_age_hours < 0.0:
+            raise ValueError(
+                f"max_age_hours must be a non-negative finite number, got {max_age_hours!r}."
+            )
+        if max_age_hours == 0.0:
+            return False
+
+    if not path.is_file():
         return False
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    if stat.st_size == 0:
+        return False
+    if max_age_hours is not None:
+        current_ts = time.time() if now is None else now
+        if current_ts - stat.st_mtime > max_age_hours * 3600.0:
+            return False
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         return isinstance(payload.get("features"), list) and len(payload["features"]) > 0
     except (OSError, json.JSONDecodeError):
         return False
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text atomically to `path` via a same-directory temp file and `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def compute_query_hash(
@@ -481,11 +529,16 @@ def fetch_grid_layer_pages(
     page_size: int = 500,
     max_retries: int = 5,
     force: bool = False,
+    cache_ttl_hours: float = DEFAULT_CACHE_TTL_HOURS,
     base_url: str = BASE_URL,
 ) -> FetchPagesResult:
-    """Fetch paginated EsriJSON pages with query-scoped cache keys and count/OID verification."""
+    """Fetch paginated EsriJSON pages with query-scoped cache keys, TTL freshness, and OID checks."""
     if page_size <= 0:
         raise ValueError(f"page_size must be positive, got {page_size!r}.")
+    if not math.isfinite(cache_ttl_hours) or cache_ttl_hours < 0.0:
+        raise ValueError(
+            f"cache_ttl_hours must be a non-negative finite number, got {cache_ttl_hours!r}."
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     query_hash = compute_query_hash(
@@ -496,10 +549,19 @@ def fetch_grid_layer_pages(
         page_size=page_size,
     )
     prefix = f"{region_slug}_{spec.name}_{query_hash}_page_"
+    now = time.time()
 
-    if force:
-        for stale in out_dir.glob(f"{prefix}*.esrijson"):
-            stale.unlink(missing_ok=True)
+    refresh_all = force or cache_ttl_hours == 0.0
+    if not refresh_all:
+        # Avoid mixing pages across snapshots if any cached page for this query has expired.
+        existing_pages = sorted(out_dir.glob(f"{prefix}*.esrijson"))
+        if any(now - p.stat().st_mtime > cache_ttl_hours * 3600.0 for p in existing_pages):
+            refresh_all = True
+            print(
+                f"[{spec.name}] Cached pages for key={query_hash} exceeded "
+                f"TTL ({cache_ttl_hours:g}h); refreshing snapshot.",
+                flush=True,
+            )
 
     count_query = urllib.parse.urlencode(
         build_query_params(bbox=bbox, where=where, count_only=True)
@@ -511,71 +573,98 @@ def fetch_grid_layer_pages(
     total = int(count_resp["count"])
     print(
         f"[{spec.name}] Total features in bbox {bbox} (where={where!r}, key={query_hash}): "
-        f"{total} (page_size={page_size})",
+        f"{total} (page_size={page_size}, cache_ttl={cache_ttl_hours:g}h)",
         flush=True,
     )
     if total == 0:
+        if refresh_all:
+            for stale in out_dir.glob(f"{prefix}*.esrijson"):
+                stale.unlink(missing_ok=True)
         return FetchPagesResult(feature_count=0, query_hash=query_hash, page_paths=())
 
-    fetched = 0
-    page = 0
-    seen_oids: set[int] = set()
-    page_paths: list[Path] = []
+    def _download_pages(target_dir: Path, use_cache: bool) -> list[Path]:
+        fetched = 0
+        page = 0
+        seen_oids: set[int] = set()
+        downloaded: list[Path] = []
 
-    while fetched < total:
-        page_path = out_dir / f"{prefix}{page:03d}.esrijson"
+        while fetched < total:
+            page_path = target_dir / f"{prefix}{page:03d}.esrijson"
 
-        if not force and is_valid_page(page_path):
-            payload = json.loads(page_path.read_text(encoding="utf-8"))
-            features = payload["features"]
-            from_cache = True
-        else:
-            page_query = urllib.parse.urlencode(
-                build_query_params(
-                    bbox=bbox,
-                    where=where,
-                    count_only=False,
-                    offset=fetched,
-                    page_size=page_size,
+            if use_cache and is_valid_page(page_path, max_age_hours=cache_ttl_hours, now=now):
+                payload = json.loads(page_path.read_text(encoding="utf-8"))
+                features = payload["features"]
+                from_cache = True
+            else:
+                page_query = urllib.parse.urlencode(
+                    build_query_params(
+                        bbox=bbox,
+                        where=where,
+                        count_only=False,
+                        offset=fetched,
+                        page_size=page_size,
+                    )
                 )
+                payload = fetch_json(
+                    f"{base_url}/{spec.layer_id}/query?{page_query}",
+                    max_retries=max_retries,
+                )
+                features = payload.get("features", [])
+                if not features:
+                    raise RuntimeError(
+                        f"[{spec.name}] Incomplete download: API returned an empty page at "
+                        f"offset {fetched} of expected {total} features."
+                    )
+                _atomic_write_text(page_path, json.dumps(payload))
+                from_cache = False
+
+            for feat in features:
+                oid = _extract_feature_oid(feat)
+                if oid in seen_oids:
+                    raise RuntimeError(
+                        f"[{spec.name}] Duplicate OBJECTID {oid} detected while paginating "
+                        f"(page {page_path.name}); aborting to avoid corrupting merged output."
+                    )
+                seen_oids.add(oid)
+
+            fetched += len(features)
+            downloaded.append(page_path)
+            page += 1
+            action = "skipped" if from_cache else "saved"
+            suffix = " (cached," if from_cache else " ("
+            print(f"  {action} {page_path.name}{suffix} {fetched}/{total})", flush=True)
+
+        if fetched != total or len(seen_oids) != total:
+            raise RuntimeError(
+                f"[{spec.name}] Count mismatch after pagination: expected {total} unique features, "
+                f"got fetched={fetched}, unique_oids={len(seen_oids)}."
             )
-            payload = fetch_json(
-                f"{base_url}/{spec.layer_id}/query?{page_query}",
-                max_retries=max_retries,
-            )
-            features = payload.get("features", [])
-            if not features:
-                raise RuntimeError(
-                    f"[{spec.name}] Incomplete download: API returned an empty page at "
-                    f"offset {fetched} of expected {total} features."
-                )
-            page_path.write_text(json.dumps(payload), encoding="utf-8")
-            from_cache = False
+        return downloaded
 
-        for feat in features:
-            oid = _extract_feature_oid(feat)
-            if oid in seen_oids:
-                raise RuntimeError(
-                    f"[{spec.name}] Duplicate OBJECTID {oid} detected while paginating "
-                    f"(page {page_path.name}); aborting to avoid corrupting merged output."
-                )
-            seen_oids.add(oid)
+    if refresh_all:
+        # Stage all refreshed pages in a temporary directory before publishing so an
+        # interrupted multi-page refresh can never leave a mixed old/new snapshot in `out_dir`.
+        with tempfile.TemporaryDirectory(
+            dir=str(out_dir),
+            prefix=f".{region_slug}_{spec.name}.tmp.",
+        ) as stage_dir_str:
+            staged_paths = _download_pages(Path(stage_dir_str), use_cache=False)
+            published_paths: list[Path] = []
+            for staged_path in staged_paths:
+                final_path = out_dir / staged_path.name
+                os.replace(staged_path, final_path)
+                published_paths.append(final_path)
 
-        fetched += len(features)
-        page_paths.append(page_path)
-        page += 1
-        action = "skipped" if from_cache else "saved"
-        suffix = " (cached," if from_cache else " ("
-        print(f"  {action} {page_path.name}{suffix} {fetched}/{total})", flush=True)
-
-    if fetched != total or len(seen_oids) != total:
-        raise RuntimeError(
-            f"[{spec.name}] Count mismatch after pagination: expected {total} unique features, "
-            f"got fetched={fetched}, unique_oids={len(seen_oids)}."
-        )
+        keep_set = set(published_paths)
+        for stale in out_dir.glob(f"{prefix}*.esrijson"):
+            if stale not in keep_set:
+                stale.unlink(missing_ok=True)
+        page_paths = published_paths
+    else:
+        page_paths = _download_pages(out_dir, use_cache=True)
 
     return FetchPagesResult(
-        feature_count=fetched,
+        feature_count=total,
         query_hash=query_hash,
         page_paths=tuple(page_paths),
     )
@@ -586,7 +675,7 @@ def merge_pages_to_gpkg(
     pages: Sequence[Path],
     out_gpkg: Path,
 ) -> Path:
-    """Merge an explicit sequence of EsriJSON pages into an EPSG:7844 GeoPackage via `ogr2ogr`."""
+    """Merge EsriJSON pages into a temporary EPSG:7844 GeoPackage, validate, then atomically replace."""
     page_list = [Path(p) for p in pages]
     if not page_list:
         raise FileNotFoundError(f"No downloaded pages provided for {spec.name}.")
@@ -594,30 +683,54 @@ def merge_pages_to_gpkg(
         if not p.is_file():
             raise FileNotFoundError(f"Expected EsriJSON page file not found: {p}")
 
-    out_gpkg.parent.mkdir(parents=True, exist_ok=True)
-    out_gpkg.unlink(missing_ok=True)
-
+    out_path = Path(out_gpkg)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     ogr2ogr_bin = shutil.which("ogr2ogr") or "ogr2ogr"
-    for idx, page_path in enumerate(page_list):
-        cmd = [ogr2ogr_bin, "-f", "GPKG"]
-        if idx > 0:
-            cmd.extend(["-update", "-append"])
-        cmd.extend(
-            [
-                "-nln",
-                spec.name,
-                "-nlt",
-                spec.ogr_nlt,
-                "-t_srs",
-                f"EPSG:{OUT_SR}",
-                str(out_gpkg),
-                str(page_path),
-            ]
-        )
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
 
-    print(f"[{spec.name}] Merged {len(page_list)} page(s) -> {out_gpkg}", flush=True)
-    return out_gpkg
+    # Stage inside a temporary directory on the same filesystem so any merge or
+    # validation failure preserves an existing `out_gpkg` untouched.
+    with tempfile.TemporaryDirectory(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.stem}.tmp.",
+    ) as tmp_dir:
+        tmp_gpkg = Path(tmp_dir) / out_path.name
+        for idx, page_path in enumerate(page_list):
+            cmd = [ogr2ogr_bin, "-f", "GPKG"]
+            if idx > 0:
+                cmd.extend(["-update", "-append"])
+            cmd.extend(
+                [
+                    "-nln",
+                    spec.name,
+                    "-nlt",
+                    spec.ogr_nlt,
+                    "-t_srs",
+                    f"EPSG:{OUT_SR}",
+                    str(tmp_gpkg),
+                    str(page_path),
+                ]
+            )
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                stderr = (exc.stderr or "").strip()
+                raise RuntimeError(
+                    f"`ogr2ogr` merge failed for {spec.name} on {page_path.name} "
+                    f"(exit code {exc.returncode}): {stderr}"
+                ) from exc
+
+        # Validate the staged GeoPackage before atomically replacing `out_path`.
+        summary = validate_grid_gpkg(tmp_gpkg, spec)
+        if summary.null_or_empty_geom_count > 0 or summary.invalid_geom_count > 0:
+            raise ValueError(
+                f"Refusing to replace {out_path} with invalid {spec.name} output: "
+                f"null_or_empty={summary.null_or_empty_geom_count}, "
+                f"invalid={summary.invalid_geom_count}."
+            )
+        os.replace(tmp_gpkg, out_path)
+
+    print(f"[{spec.name}] Merged {len(page_list)} page(s) -> {out_path}", flush=True)
+    return out_path
 
 
 def validate_grid_gpkg(gpkg_path: Path, spec: GridLayerSpec) -> GridValidationSummary:
@@ -869,7 +982,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--buffer-km",
         type=float,
         default=DEFAULT_BUFFER_KM,
-        help=f"Metric buffer radius around reference zones in km (default: {DEFAULT_BUFFER_KM})",
+        help=(
+            "Metric expansion in km applied to the reference zones bounding envelope "
+            f"in --metric-srid (default: {DEFAULT_BUFFER_KM})"
+        ),
     )
     parser.add_argument(
         "--metric-srid",
@@ -912,6 +1028,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--force",
         action="store_true",
         help="Re-download pages even if valid cached pages exist locally",
+    )
+    parser.add_argument(
+        "--cache-ttl-hours",
+        type=float,
+        default=DEFAULT_CACHE_TTL_HOURS,
+        help=(
+            "Maximum age in hours before cached EsriJSON pages are refreshed; "
+            f"set 0 to disable cache reuse (default: {DEFAULT_CACHE_TTL_HOURS:g})"
+        ),
     )
     parser.add_argument(
         "--merge",
@@ -1006,6 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
                 page_size=args.page_size,
                 max_retries=args.max_retries,
                 force=args.force,
+                cache_ttl_hours=args.cache_ttl_hours,
             )
             if fetch_res.feature_count == 0:
                 print(
